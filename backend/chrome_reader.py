@@ -136,7 +136,9 @@ def _request(kind, url, transport):
     except ListingForbidden:
         raise
     except AccessBlocked:
-        block(site)
+        # HD stops the failed job; don't lock unrelated lists, details or nodes.
+        if site != "hd":
+            block(site)
         pacing.denied(site)
         raise
     finally:

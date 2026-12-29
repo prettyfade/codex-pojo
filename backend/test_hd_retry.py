@@ -41,7 +41,7 @@ class RetryTest(unittest.TestCase):
                 self.read(dict(blocked=True,error=error,challenge=True))
         with self.assertRaises(cr.AccessBlocked):
             self.read(dict(blocked=True,error='HTTP 403'))
-        self.assertEqual(self.block.call_count,4)
+        self.block.assert_not_called()
         self.assertEqual(self.bridge.call_count,4)
 
     def test_active_hold(self):
