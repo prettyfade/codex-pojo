@@ -1,4 +1,5 @@
 """Single-flight local transport for the installed Chrome extension."""
+from threading import Lock
 import json
 import random
 import secrets
@@ -17,6 +18,7 @@ GAP = (8, 12)          # 同一站点两页之间的随机间隔（秒）
 COOLDOWN = 60 * 60     # 受限后同站点暂停访问的时长（秒）
 COOLDOWN_FILE = Path(__file__).resolve().parent.parent / ".collector-cooldown.json"
 _last = {}
+_channel = Lock()
 
 
 def site_of(kind):
@@ -94,7 +96,29 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def request(kind, url):
+class ListingForbidden(AccessBlocked):
+    """An explicit HTTP 403 on the main listing document."""
+
+
+class TemporaryReadError(ValueError):
+    pass
+
+
+def request(kind, url, *, transport=None):
+    with _channel:
+        for attempt in range(2):
+            try:
+                return _request(kind, url, transport or exchange)
+            except (ListingForbidden, TemporaryReadError, TimeoutError, ConnectionResetError) as exc:
+                if kind != "hd":
+                    raise
+                if attempt:
+                    if isinstance(exc, ListingForbidden):
+                        raise AccessBlocked("访问受限：HD 列表重载后仍返回 HTTP 403，已停止采集") from exc
+                    raise ValueError(f"HD 列表重载后仍失败，已停止采集：{exc}") from exc
+
+
+def _request(kind, url, transport):
     parsed = urlsplit(url)
     host = "www.homedepot.com" if kind.startswith("hd") else "www.lowes.com"
     paths = {"hd":("/b/","/s/"),"lowes":("/pl/","/search"),"hd_detail":("/p/",),"lowes_detail":("/pd/",)}
@@ -108,7 +132,9 @@ def request(kind, url):
     if kind.endswith("_detail"):
         pacing.spend(site)
     try:
-        return exchange(kind, url, parsed)
+        return transport(kind, url, parsed)
+    except ListingForbidden:
+        raise
     except AccessBlocked:
         block(site)
         pacing.denied(site)
@@ -137,13 +163,20 @@ def exchange(kind, url, parsed):
         while server.result is None:
             server.handle_request()
             if time.monotonic()-started > (155 if server.claimed else 50):
-                raise ValueError("Chrome 页面超时，保留断点" if server.claimed else
-                                 "未连接普通 Chrome，请打开浏览器并启用前台分层采集扩展")
+                if server.claimed:
+                    raise TemporaryReadError("Chrome 页面超时，保留断点")
+                raise ValueError("未连接普通 Chrome，请打开浏览器并启用前台分层采集扩展")
         data = server.result
         if data.get("blocked"):
+            if kind == "hd" and data.get("error") == "HTTP 403" and data.get("challenge") is False:
+                raise ListingForbidden("HD 列表 HTTP 403")
             raise AccessBlocked("Chrome 访问受限或需要验证，已停止 " + str(data.get("error",""))[:100])
         if not isinstance(data.get("result"),dict) or data.get("error"):
-            raise ValueError("Chrome 读取失败 " + str(data.get("error",""))[:160])
+            error = str(data.get("error",""))[:160]
+            if error in ("列表加载不完整，保留断点", "net::ERR_CONNECTION_RESET",
+                          "net::ERR_TIMED_OUT", "net::ERR_CONNECTION_CLOSED"):
+                raise TemporaryReadError(error)
+            raise ValueError("Chrome 读取失败 " + error)
         return data["result"]
 
 
