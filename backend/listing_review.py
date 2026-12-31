@@ -1,5 +1,9 @@
 """Local, source-backed suggestions for the exact columns shown before export."""
 import html
+import hashlib
+import threading
+import time
+from collections import OrderedDict
 import importlib.util
 import os
 import subprocess
@@ -49,8 +53,42 @@ def vanity_parser():
     return module.parse
 
 
-@lru_cache(maxsize=100)
+# Keep only recognized text. Limit simultaneous image downloads to the old 2 x 4.
+_scan_slots=threading.BoundedSemaphore(2)
+_text_cache=OrderedDict()
+_cache_lock=threading.Lock()
+
+
 def scan(urls):
+    keys=[hashlib.sha256(url.encode()).digest() for url in urls]
+    found={}
+    with _scan_slots:
+        with _cache_lock:
+            for key in keys:
+                entry=_text_cache.get(key)
+                if entry and entry[0]>time.monotonic():
+                    found[key]=entry[1]
+                    _text_cache.move_to_end(key)
+        missing={k:u for k,u in zip(keys,urls) if k not in found}
+        if missing:
+            order=list(missing)
+            try:
+                rows=_scan_missing(tuple(missing.values()))
+            except (OSError,ValueError,subprocess.SubprocessError):
+                if not found:
+                    raise
+                rows=[]
+            with _cache_lock:
+                for i,text in rows:
+                    key=order[i]
+                    found[key]=text
+                    _text_cache[key]=(time.monotonic()+3600,text)
+                    if len(_text_cache)>2048:
+                        _text_cache.popitem(last=False)
+    return [(i,found[k]) for i,k in enumerate(keys) if k in found]
+
+
+def _scan_missing(urls):
     def prepare(pair):
         index,url=pair
         try:
@@ -75,6 +113,8 @@ def scan(urls):
         if proc.returncode:
             raise OSError('图片识别失败')
         lines=[line for line in proc.stdout.decode('utf8').splitlines() if line.strip()]
+        if len(lines)!=len(files):
+            raise ValueError('图片识别返回数量不符')
         result=[]
         for (i,_),line in zip(files,lines):
             if line.strip() and (value:=json.loads(line)) is not None:
@@ -413,6 +453,9 @@ def register_review(app):
     def ocr(r:Reviewed,start:int=0):
         d,layout=load(r)
         images=analyze(r,d,layout)['images']
+        return read_batch(d,images,start)
+
+    def read_batch(d,images,start):
         urls=tuple(images[max(0,start):max(0,start)+6])
         try:
             lines=scan(urls)
@@ -445,7 +488,7 @@ def register_review(app):
                     matches.append(dict(label=label,value=m[1]+' '+m[2],image=start+i))
         return dict(lines=[dict(image=start+i,text=t) for i,t in lines if t],matches=matches,read=len(lines))
 
-    listing_jobs.register(app,Reviewed,load,analyze,ocr)
+    listing_jobs.register(app,Reviewed,load,analyze,read_batch)
 
     @app.post('/api/sheets/review/export')
     def export_reviewed(rows:list[Reviewed]):

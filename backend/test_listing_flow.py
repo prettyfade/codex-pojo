@@ -64,7 +64,7 @@ class FlowTest(unittest.TestCase):
         with closing(sqlite3.connect(ps.DB)) as db,db:
             db.execute('CREATE TABLE drafts(id TEXT PRIMARY KEY,source TEXT)')
             db.execute("INSERT INTO layouts VALUES('L','Cabinets','t',?)",(json.dumps(self.layout),))
-            for i in '123':
+            for i in '1234':
                 db.execute('INSERT INTO drafts VALUES(?,?)',(i,json.dumps(draft('A'+i))))
         self.addCleanup(jobs.join,5)
 
@@ -167,6 +167,39 @@ class FlowTest(unittest.TestCase):
             self.assertEqual(self.routes['queue']([self.row()],redo=True)['count'],1)
             jobs.join(5)
             self.assertEqual(run.call_count,1)
+
+    def test_four_workers_and_timing(self):
+        gate=threading.Barrier(4,timeout=5)
+        def run(row,*args):
+            gate.wait()
+            return dict(updates={})
+        with patch.object(jobs,'run_item',side_effect=run):
+            self.routes['queue']([self.row(k) for k in '1234'])
+            jobs.join(8)
+        rows=self.routes['progress'](jobs.Jobs(keys=list('1234'),template_id='L'))
+        self.assertEqual(len(rows),4)
+        for row in rows.values():
+            self.assertEqual(row['status'],'完成')
+            self.assertGreaterEqual(row['elapsed'],0)
+
+    def test_estimate_uses_recent_completed_work(self):
+        now=time.time()
+        with closing(jobs.connect()) as db,db:
+            db.executemany("INSERT INTO listing_jobs(draft,layout,status,started,finished,heartbeat) VALUES(?,'L',?,?,?,?)",
+                [('1','完成',now-120,now-20,now),('2','完成',now-180,now-80,now),
+                 ('3','处理中',now-10,None,now),('4','排队中',None,None,0)])
+        with patch.object(jobs.time,'time',return_value=now):
+            item=self.routes['progress'](jobs.Jobs(keys=['3'],template_id='L'))['3']
+        self.assertEqual((item['elapsed'],item['eta']),(10,100))
+
+    def test_shared_images_keep_positions_and_retry_missing(self):
+        with patch.object(review,'_text_cache',review.OrderedDict()), patch.object(review,'_scan_missing') as scan:
+            scan.side_effect=[[(0,'A')],[(0,'B')],[(0,'fresh')]]
+            self.assertEqual(review.scan(('a','b','a')),[(0,'A'),(2,'A')])
+            self.assertEqual(review.scan(('b','a')),[(0,'B'),(1,'A')])
+            scan.assert_called_with(('b',))
+            with patch.object(review.time,'monotonic',return_value=time.monotonic()+3700):
+                self.assertEqual(review.scan(('a',)),[(0,'fresh')])
 
     def test_two_products_run_together(self):
         together=threading.Barrier(2,timeout=5)

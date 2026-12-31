@@ -138,6 +138,24 @@ def background_log():
         sys.stdout = sys.stderr = path.open('w' if big else 'a', encoding='utf8', buffering=1)
 
 
+def start_if_configured():
+    """主后端启动时复用已有接收服务，未配对的机器跳过。"""
+    import logging
+    import subprocess
+    import sys
+    try:
+        config = STATE/'bridge-host.txt'
+        if not config.is_file() or not (STATE/'nodes.json').is_file():
+            return
+        host = config.read_text().strip()
+        if not host or occupied(host):
+            return
+        subprocess.Popen([str(Path(sys.executable).with_name('pythonw.exe')),
+                          '-m', 'backend.node_bridge'], cwd=STATE.parent)
+    except (OSError, ValueError):
+        logging.exception('Mac 接收服务启动失败')
+
+
 def occupied(host, port=PORT):
     import socket
     with socket.socket() as sock:

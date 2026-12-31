@@ -76,11 +76,24 @@ from contextlib import asynccontextmanager
 from backend import store_cleanup
 @asynccontextmanager
 async def lifespan(app):
+ import os
+ if os.name == 'nt' and not os.getenv('HD_NO_SCHEDULER'):
+  from backend.node_bridge import start_if_configured
+  start_if_configured()
  from backend import competitors
  store_cleanup.start()
  stop=competitors.start_scheduler()
  from backend import agent
  agent.start(stop)
+ if not os.getenv('HD_NO_SCHEDULER'):
+  import threading, logging
+  def resume_listings():
+   while not stop.wait(120):
+    try:
+     app.state.resume_subscription()
+    except Exception:
+     logging.exception('产品表额度检查失败')
+  threading.Thread(target=resume_listings,daemon=True).start()
  try:
   yield
  finally:
