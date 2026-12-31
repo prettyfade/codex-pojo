@@ -133,14 +133,48 @@ async function search(n=1){
   finally { if(id===seq)loading.value=false }
 }
 onMounted(()=>search())
-const progress=ref<Record<string,{status:string,step:string,reader?:string,writer?:string}>>({})
+const progress=ref<Record<string,{status:string,step:string,reader?:string,writer?:string,metrics?:{calls:number,shared:number,seconds:Record<string,number>},elapsed?:number|null,eta?:number|null}>>({})
 const ready=computed(()=>targets.value.filter(r=>progress.value[r.key]?.status==='完成'))
 const pending=computed(()=>targets.value.filter(r=>['未生成','失败','已暂停'].includes(progress.value[r.key]?.status||'未生成')))
 const queued=computed(()=>targets.value.filter(r=>progress.value[r.key]?.status==='排队中'))
+function duration(seconds:number){
+ const m=Math.floor(seconds/60)
+ return m>=60?Math.floor(m/60)+'小时'+m%60+'分':m?m+'分'+seconds%60+'秒':seconds+'秒'
+}
+const batchTiming=computed(()=>{
+ const active=visible.value.map(r=>progress.value[r.key]).filter(p=>p?.status==='处理中')
+ const eta=active[0]?.eta
+ return active.length?active.length+' 款处理中'+(eta==null?'':' · 全部队列预计还需 '+duration(Math.ceil(eta/60)*60)):''
+})
 const running=computed(()=>visible.value.find(r=>progress.value[r.key]?.status==='处理中'))
+const quota=ref<any>({})
+let quotaTimer:number|undefined
+const checking=ref(false)
+async function checkQuota(){
+ if(checking.value)return
+ checking.value=true
+ try{quota.value=(await post('review/settings?quota=true',{})).data}
+ catch{quota.value={error:'额度读取失败，请稍后刷新'}}
+ finally{checking.value=false}
+}
+const quotaPolicy=computed(()=>{
+ const q=quota.value
+ if(q.error)return q.error
+ if(!q.windows?.length)return q.busy?'订阅请求处理中':'等待额度数据'
+ if(q.retry>Date.now()/1000)return '限流中，稍后自动检查'
+ if(q.left<=10)return '保留 10%，暂停新请求'
+ if(q.left<20)return '仅允许手动方案，批量任务暂停'
+ return q.left<50?'批量请求降速':'正常'
+})
+function windowName(m:number){
+ return m===10080?'每周':m%60===0&&m?m/60+' 小时':m?m+' 分钟':'额度'
+}
+onMounted(()=>{void checkQuota();quotaTimer=window.setInterval(checkQuota,60000)})
+onUnmounted(()=>window.clearInterval(quotaTimer))
 const reader=ref('local'),writer=ref('hybrid'),model=ref(''),configured=ref(false),agentsReady=ref(false)
 const names:Record<string,string>={local:'Qwen 4B',codex:'Codex',hybrid:'Qwen + Codex',openai:'OpenAI'}
-const agents=computed(()=>({reader:reader.value,writer:writer.value}))
+const mode=ref('premium')
+const agents=computed(()=>({reader:reader.value,writer:writer.value,mode:writer.value==='codex'?mode.value:'premium'}))
 const aiName=computed(()=>names[reader.value]+' 读取 · '+names[writer.value]+' 生成')
 const agentKey=storage+'.agents'
 watch(agents,value=>{if(agentsReady.value)localStorage.setItem(agentKey,JSON.stringify(value))},{flush:'sync'})
@@ -224,6 +258,7 @@ onMounted(async()=>{
   builtinHeaders.value=data.headers;generic.value=data.generic
   configured.value=data.configured;model.value=data.model
   const saved=JSON.parse(localStorage.getItem(agentKey)||'{}')
+  if(['fast','standard','premium'].includes(saved.mode))mode.value=saved.mode
   const choices=['local','codex',...(configured.value?['openai']:[])]
   reader.value=choices.includes(saved.reader)?saved.reader:data.provider==='openai'&&configured.value?'openai':'local'
   writer.value=[...choices,'hybrid'].includes(saved.writer)?saved.writer:data.provider
@@ -329,10 +364,28 @@ async function rename(table:any){
 </script>
 <template>
   <div class="sheets">
+    <section class="quota-bar" aria-label="Codex 订阅额度">
+      <strong>Codex {{quota.plan||'订阅'}}</strong>
+      <span v-for="(w,i) in quota.windows" :key="i">
+        {{windowName(w.minutes)}} 剩余 <b>{{w.left}}%</b>
+        <small v-if="w.reset">{{new Date(w.reset*1000).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}} 重置</small>
+      </span>
+      <span>{{quotaPolicy}}</span>
+      <span v-if="quota.counts">处理中 {{quota.counts['处理中']||0}} · 排队 {{quota.counts['排队中']||0}} · 等待恢复 {{quota.held}} · 失败 {{quota.counts['失败']||0}}</span>
+      <el-button link type="primary" :loading="checking" @click="checkQuota">刷新额度</el-button>
+    </section>
     <el-dialog v-model="scopeDialog" title="选择制作列和文案版本" width="min(760px,94vw)" top="7vh" append-to-body destroy-on-close>
       <div>{{batch.length}} 个 SKU · {{layout?.name||template(group)}}</div>
       <ListingAgents v-model:reader="reader" v-model:writer="writer" :model="model" :configured="configured" :disabled="!!busy||!agentsReady"/>
       <el-alert v-if="redo" type="warning" :closable="false" title="将重新生成并替换现有结果。所选文案列里人工改过的内容会被新文案覆盖，规格列的修改保留。"/>
+      <div v-if="writer==='codex'">
+        <el-radio-group v-model="mode">
+          <el-radio-button value="fast">极速 · 批量初稿</el-radio-button>
+          <el-radio-button value="standard">标准 · 批量修复</el-radio-button>
+          <el-radio-button value="premium">精品 · 单款精修</el-radio-button>
+        </el-radio-group>
+        <p>均保留事实复核。极速模式标记问题供人工处理，标准模式减少自动改写轮次。</p>
+      </div>
       <ListingScope v-if="scopeDialog" :headers="activeHeaders" :initial="initialScope" @change="scope=$event"/>
       <template #footer>
        <el-button @click="scopeDialog=false">取消</el-button>
@@ -387,7 +440,7 @@ async function rename(table:any){
         <div class="tools">
           <el-button link type="primary" :disabled="!!busy" @click="project=t.id">{{project===t.id?'当前表':'查看'}}</el-button>
           <el-button link :disabled="!!busy" @click="rename(t)">改名</el-button>
-          <el-button v-if="t.active" link type="warning" :disabled="!!busy" @click="control('pause',t.items,true)">暂停整表</el-button>
+          <el-button v-if="t.active||t.items.some((r:any)=>progress[r.key]?.step?.startsWith('等待订阅恢复'))" link type="warning" :disabled="!!busy" @click="control('pause',t.items,true)">暂停整表</el-button>
           <el-button v-if="t.paused" link type="primary" :disabled="!!busy" @click="control('resume',t.items,true)">继续整表</el-button>
           <el-button link type="danger" :disabled="!!busy" @click="control('delete',t.items,true)">删除</el-button>
         </div>
@@ -406,7 +459,7 @@ async function rename(table:any){
       <div class="pipeline" v-if="targets.length">
         <div class="bar">
           <b>AI 生成进度　{{ready.length}} / {{targets.length}}</b>
-          <span class="grow">{{running?running.sku+' · '+progress[running.key]?.step:queued.length?'等待处理':pending.length?'选择制作列和版本后开始生成':'已完成，等待人工审核'}}</span>
+          <span class="grow">{{running?batchTiming+' · '+running.sku+' · '+progress[running.key]?.step:queued.length?'等待处理':visible.some(r=>progress[r.key]?.step?.startsWith('等待订阅恢复'))?'额度受限，保留进度，恢复后自动继续':pending.length?'选择制作列和版本后开始生成':'已完成，等待人工审核'}}</span>
           <el-button v-if="queued.length" :disabled="!!busy" @click="control('pause',queued)">暂停排队 ({{queued.length}})</el-button>
           <el-button v-if="adjustable.length" :disabled="!!busy" @click="configure(adjustable)">Agent、列与版本 ({{adjustable.length}})</el-button>
         </div>
@@ -431,7 +484,11 @@ async function rename(table:any){
         <el-table-column label="AI 处理状态" width="175"><template #default="{row:r}">
           <el-tag :type="progress[r.key]?.status==='完成'?'success':progress[r.key]?.status==='失败'?'danger':'info'">{{progress[r.key]?.status||'未生成'}}</el-tag>
           <div v-if="progress[r.key]?.reader" class="step">读 {{names[progress[r.key]!.reader!]}} · 写 {{names[progress[r.key]!.writer!]}}</div>
-          <div class="step">{{progress[r.key]?.step}}</div>
+          <div v-if="progress[r.key]?.metrics" class="step">
+            Codex 发起 {{progress[r.key]?.metrics?.calls}} 次 · 参与合批 {{progress[r.key]?.metrics?.shared}} 次
+            <span v-for="(seconds,label) in progress[r.key]?.metrics?.seconds" :key="label"> · {{label}} {{seconds}}秒</span>
+          </div>
+          <div class="step">{{progress[r.key]?.step}}<span v-if="progress[r.key]?.elapsed!=null"> · 用时 {{duration(progress[r.key]!.elapsed!)}}</span></div>
         </template></el-table-column>
         <el-table-column width="220" label="操作" fixed="right"><template #default="{row:r}">
           <el-button v-if="progress[r.key]?.status==='完成'" link type="primary" @click="auditRows([r])">审核</el-button>
@@ -508,6 +565,9 @@ async function rename(table:any){
   </div>
 </template>
 <style scoped>
+.quota-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 18px;padding:10px 12px;border-radius:8px;background:#f0f6ff;color:#344968;font-size:13px;margin-bottom:12px}
+.quota-bar small{color:#526785;margin-left:4px}
+.quota-bar strong,.quota-bar b{color:#2152b1}
 .overview span{font-size:13px;color:#687d97}
 .boards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:12px;max-height:385px;overflow:auto}
 .boards article{min-width:0;border:1px solid #dce4ef;border-radius:10px;padding:14px;background:white}

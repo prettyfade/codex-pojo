@@ -1,4 +1,4 @@
-"""Durable per-draft listing preparation. Two SKUs run at a time, finished steps survive a retry."""
+"""Durable per-draft listing preparation. Finished steps survive a retry."""
 import hashlib
 import json
 import time
@@ -8,14 +8,14 @@ import threading
 import traceback
 import uuid
 from typing import Literal
-from backend import listing_runtime
+from backend import listing_runtime, listing_codex, listing_batch as batch
 from contextlib import closing
 from fastapi import HTTPException
 from pydantic import BaseModel,Field
 from backend import product_sheets as sheets, listing_copy_ai as ai, listing_rules as rules
 
 lock=threading.Lock()
-WORKERS=2           # Codex and OpenAI run side by side, the local model still answers one request at a time
+WORKERS=4           # Codex and OpenAI run side by side, the local model still answers one request at a time
 workers=[]
 
 
@@ -47,6 +47,7 @@ def connect():
 
 
 class Agents(BaseModel):
+    mode:Literal['fast','standard','premium']='premium'
     reader:Literal['local','codex','openai']|None=None
     writer:Literal['local','codex','openai','hybrid']|None=None
 
@@ -60,7 +61,7 @@ def resolve_agents(choice,copy_only=False):
     reader=(choice and choice.reader) or ('openai' if config['provider']=='openai' else 'local')
     if 'openai' in ([writer] if copy_only else [writer,reader]) and not ai.key():
         raise HTTPException(409,'请先在设置中配置 OpenAI API 密钥')
-    return dict(**config,reader=reader,writer=writer)
+    return dict(**config,reader=reader,writer=writer,mode=choice.mode if choice else 'premium')
 
 
 def read_agent(options):
@@ -182,7 +183,7 @@ def run_item(r,options,load,analyze,ocr,progress,saved=None):
         report['images']=[]
     for start in range(0,len(report['images']),6):
         progress(f"读图 {start+1}/{len(report['images'])}")
-        part=saved.step('ocr',report['images'][start:start+6],lambda:ocr(r,start),lambda v:v['read']>0)
+        part=saved.step('ocr',report['images'][start:start+6],lambda:ocr(d,report['images'],start),lambda v:v['read']==len(report['images'][start:start+6]))
         report['lines'].extend(part['lines'])
         report['matches'].extend(part['matches'])
         report['read']+=part['read']
@@ -239,7 +240,7 @@ def run_item(r,options,load,analyze,ocr,progress,saved=None):
         progress(agent+' · 生成文案 '+style)
         option=options.model_copy(update={'variant':style,'previous':versions[-1]['values'] if versions else {}})
         try:
-            inputs=[option.model_dump(),report['requested_roles'],report['lines'],r.corrections,detail,ai.product_table_guide(),
+            inputs=[option.model_dump(exclude={'batch_id'}),report['requested_roles'],report['lines'],r.corrections,detail,ai.product_table_guide(),
                     [(f['i'],f['value']) for f in report['all_fields'] if not f['role']]]
             version=saved.step('copy '+style,inputs,lambda:ai.generate(option,report,d,r.corrections),
                                lambda v:not any('自动复核未完成' in n for n in v.get('notes',[])))
@@ -313,11 +314,45 @@ def enrich(r,report):
     return report
 
 
+AUTO_HOLD='等待订阅恢复 · '
+
+
+def uses_subscription(options):
+    provider=options.get('provider','local')
+    return options.get('reader')=='codex' or (options.get('writer') or provider) in ('codex','hybrid')
+
+
+def hold_queue(reason):
+    with closing(connect()) as db,db:
+        db.execute('BEGIN IMMEDIATE')
+        rows=db.execute("SELECT draft,layout,options FROM listing_jobs WHERE status IN ('排队中','处理中')").fetchall()
+        db.executemany("UPDATE listing_jobs SET status='已暂停',step=?,run_id=NULL WHERE draft=? AND layout=?",
+                       [(AUTO_HOLD+reason,k,l) for k,l,o in rows if uses_subscription(json.loads(o or '{}'))])
+
+
+def resume_subscription():
+    with closing(connect()) as db:
+        if not db.execute("SELECT 1 FROM listing_jobs WHERE status='已暂停' AND step LIKE ?",(AUTO_HOLD+'%',)).fetchone():
+            return False
+    state=listing_codex.server.status()
+    if state.get('busy') or state.get('left',0)<listing_codex.BATCH_MIN or state.get('retry',0)>time.time():
+        return False
+    with closing(connect()) as db,db:
+        return bool(db.execute("UPDATE listing_jobs SET status='排队中',step='等待生成' WHERE status='已暂停' AND step LIKE ?",
+                               (AUTO_HOLD+'%',)).rowcount)
+
+
 def register(app,Reviewed,load,analyze,ocr):
     with closing(connect()) as db,db:
         db.execute('CREATE TABLE IF NOT EXISTS listing_config(id INTEGER PRIMARY KEY,provider TEXT,model TEXT)')
         db.execute('''CREATE TABLE IF NOT EXISTS listing_jobs(draft TEXT,layout TEXT,body TEXT,options TEXT,
                     status TEXT,step TEXT,result TEXT, PRIMARY KEY(draft,layout))''')
+        columns={r[1] for r in db.execute('PRAGMA table_info(listing_jobs)')}
+        if 'metrics' not in columns:
+            db.execute('ALTER TABLE listing_jobs ADD COLUMN metrics TEXT')
+        for column in ('started','finished'):
+            if column not in columns:
+                db.execute(f'ALTER TABLE listing_jobs ADD COLUMN {column} REAL')
         if 'saved' not in {r[1] for r in db.execute('PRAGMA table_info(listing_jobs)')}:
             db.execute('ALTER TABLE listing_jobs ADD COLUMN saved TEXT')
 
@@ -328,7 +363,12 @@ def register(app,Reviewed,load,analyze,ocr):
             db.execute('ALTER TABLE listing_jobs ADD COLUMN run_id TEXT')
 
     @app.post('/api/sheets/review/settings')
-    def read_settings():
+    def read_settings(quota:bool=False):
+        if quota:
+            with closing(connect()) as db:
+                counts=dict(db.execute("SELECT status,count(*) FROM listing_jobs GROUP BY status"))
+                held=db.execute("SELECT count(*) FROM listing_jobs WHERE status='已暂停' AND step LIKE ?",(AUTO_HOLD+'%',)).fetchone()[0]
+            return dict(**listing_codex.server.status(),counts=counts,held=held)
         return dict(**settings(),agent_selection=True,configured=bool(ai.key()),headers=sheets.HEADERS,generic=sheets.GENERIC)
 
     @app.post('/api/sheets/review/configure')
@@ -351,8 +391,8 @@ def register(app,Reviewed,load,analyze,ocr):
                     return
                 token=uuid.uuid4().hex
                 args=(*item[:2],token)
-                db.execute("UPDATE listing_jobs SET status='处理中',heartbeat=?,run_id=? WHERE draft=? AND layout=?",
-                           (time.time(),token,*item[:2]))
+                db.execute("UPDATE listing_jobs SET status='处理中',started=?,finished=NULL,metrics=NULL,heartbeat=?,run_id=? WHERE draft=? AND layout=?",
+                           (time.time(),time.time(),token,*item[:2]))
             active=" WHERE draft=? AND layout=? AND run_id=? AND status='处理中'"
             beat=[time.time()]
             def check():
@@ -371,9 +411,20 @@ def register(app,Reviewed,load,analyze,ocr):
                 with closing(connect()) as db,db:
                     db.execute('UPDATE listing_jobs SET saved=?,heartbeat=?'+active,(json.dumps(data,ensure_ascii=False),time.time(),*args))
             marker=listing_runtime.checkpoint.set(check)
+            saved=Saved(json.loads(item[4] or '{}'),keep)
+            cache=listing_codex.cache_step.set(saved.step)
+            def metrics(stats):
+                with closing(connect()) as db,db:
+                    db.execute('UPDATE listing_jobs SET metrics=?'+active,(json.dumps(stats),*args))
+            marker_batch=batch.session.set(None)
             try:
-                result=run_item(Reviewed.model_validate_json(item[2]),ai.Options.model_validate_json(item[3]),load,analyze,ocr,step,Saved(json.loads(item[4] or '{}'),keep))
+                options=ai.Options.model_validate_json(item[3])
+                batch.session.set(batch.Session(options.batch_id or token,options.mode,metrics))
+                result=run_item(Reviewed.model_validate_json(item[2]),options,load,analyze,ocr,step,saved)
                 status,detail,body='完成','；'.join(result.get('notices',[])) or '待审核',json.dumps(result,ensure_ascii=False)
+            except listing_codex.Hold as exc:
+                hold_queue(str(exc))
+                continue
             except listing_runtime.Interrupted:
                 continue
             except Exception as e:
@@ -381,9 +432,11 @@ def register(app,Reviewed,load,analyze,ocr):
                     traceback.print_exc()
                 status,detail,body='失败',str(e.detail) if isinstance(e,HTTPException) else '处理异常，请重试',None
             finally:
+                batch.session.reset(marker_batch)
+                listing_codex.cache_step.reset(cache)
                 listing_runtime.checkpoint.reset(marker)
             with closing(connect()) as db,db:
-                db.execute('UPDATE listing_jobs SET status=?,step=?,result=?,run_id=NULL'+active,(status,detail,body,*args))
+                db.execute('UPDATE listing_jobs SET status=?,step=?,result=?,finished=?,run_id=NULL'+active,(status,detail,body,time.time(),*args))
 
     def kick():
         with lock:
@@ -394,6 +447,11 @@ def register(app,Reviewed,load,analyze,ocr):
                 workers.append(threading.Thread(target=work,daemon=True))
                 workers[-1].start()
 
+    def recover():
+        if resume_subscription():
+            kick()
+    app.state.resume_subscription=recover
+
     @app.post('/api/sheets/review/queue')
     def queue(rows:list[Reviewed],redo:bool=False):
         batch=rows
@@ -401,7 +459,7 @@ def register(app,Reviewed,load,analyze,ocr):
             raise HTTPException(422,'请按同一类目和模板处理')
         if any(r.agents!=batch[0].agents for r in batch):
             raise HTTPException(422,'请按相同 Agent 配置分批提交')
-        opts=json.dumps(resolve_agents(batch[0].agents))
+        opts=json.dumps(dict(resolve_agents(batch[0].agents),batch_id=uuid.uuid4().hex))
         d,layout=load(batch[0])
         headers=layout['headers'] if layout else sheets.HEADERS.get(d['_category'],sheets.GENERIC)
         available={i for i,h in enumerate(headers) if h.strip()}
@@ -429,7 +487,7 @@ def register(app,Reviewed,load,analyze,ocr):
                 for table,column in [('listing_jobs','draft'),('listing_copy_history','draft'),('drafts','id')]:
                     db.executemany(f'DELETE FROM {table} WHERE {column}=?',[(key,) for key in keys])
             elif req.action=='pause':
-                db.executemany("UPDATE listing_jobs SET status='已暂停',step='已暂停',run_id=NULL WHERE draft=? AND layout=? AND status IN ('排队中','处理中')",pairs)
+                db.executemany("UPDATE listing_jobs SET status='已暂停',step='已暂停',run_id=NULL WHERE draft=? AND layout=? AND status IN ('排队中','处理中','已暂停')",pairs)
             else:
                 db.executemany("UPDATE listing_jobs SET status='排队中',step='等待生成',run_id=NULL WHERE draft=? AND layout=? AND status='已暂停'",pairs)
         if req.action=='resume':
@@ -444,13 +502,27 @@ def register(app,Reviewed,load,analyze,ocr):
             if pause:
                 db.executemany("UPDATE listing_jobs SET status='已暂停',step='已暂停',run_id=NULL WHERE status IN ('排队中','处理中') AND draft=? AND layout=?",[(k,req.template_id) for k in wanted])
             out={}
-            for k,s,t,raw in db.execute('SELECT draft,status,step,options FROM listing_jobs WHERE layout=?',(req.template_id,)):
+            now=time.time()
+            samples=db.execute("""SELECT finished-started FROM listing_jobs
+                WHERE status='完成' AND layout=? AND finished>started AND finished>?
+                ORDER BY finished DESC LIMIT 12""",(req.template_id,now-86400)).fetchall()
+            eta=None
+            if len(samples)>=2:
+                avg=sum(x[0] for x in samples)/len(samples)
+                remaining=db.execute("""SELECT started,status FROM listing_jobs
+                    WHERE status IN ('排队中','处理中')""").fetchall()
+                costs=[max(avg*.1,avg-(now-start)) if start and state=='处理中' else avg for start,state in remaining]
+                eta=round(max(max(costs,default=0),sum(costs)/WORKERS))
+            for k,s,t,raw,start,end,metrics in db.execute('SELECT draft,status,step,options,started,finished,metrics FROM listing_jobs WHERE layout=?',(req.template_id,)):
                 if k in wanted:
                     opts=json.loads(raw or '{}')
                     provider=opts.get('provider','local')
                     reader=opts.get('reader') or ('openai' if provider=='openai' else 'local')
                     writer=opts.get('writer') or provider
-                    out[k]=dict(status=s,step=t,reader=reader,writer=writer)
+                    elapsed=(now if s=='处理中' else end if s in ('完成','失败') else None)
+                    out[k]=dict(status=s,step=t,reader=reader,writer=writer,metrics=json.loads(metrics or 'null'),
+                                elapsed=max(0,round(elapsed-start)) if start and elapsed else None,
+                                eta=eta if s in ('处理中','排队中') else None)
             for key in set(req.missing_images).intersection(out):
                 row=db.execute("SELECT json_extract(source,'$._images[0]') FROM drafts WHERE id=?",(key,)).fetchone()
                 if row and row[0]:

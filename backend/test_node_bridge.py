@@ -14,6 +14,23 @@ from unittest.mock import patch
 import requests
 import uvicorn
 from backend import team_start, node_bridge
+
+
+class BridgeStartupTest(unittest.TestCase):
+    def test_start_only_when_configured_and_idle(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(node_bridge, 'STATE', Path(tmp)), \
+                patch('subprocess.Popen') as launch, patch.object(node_bridge, 'occupied') as busy:
+            node_bridge.start_if_configured()
+            launch.assert_not_called()
+            (Path(tmp)/'bridge-host.txt').write_text('127.0.0.1')
+            (Path(tmp)/'nodes.json').write_text('{}')
+            busy.return_value = True
+            node_bridge.start_if_configured()
+            launch.assert_not_called()
+            busy.return_value = False
+            node_bridge.start_if_configured()
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[0][1:], ['-m', 'backend.node_bridge'])
 from mac.bridge_check import run
 
 

@@ -36,6 +36,7 @@ class Session(BaseModel):
 
 
 class Send(Session):
+    skill: Literal['none','auto','general','vanity','door'] = 'none'
     text: str = Field(min_length=1, max_length=4000)
     engine: Literal['auto', 'codex', 'claude'] = 'auto'
 
@@ -342,7 +343,26 @@ def engines():
     return engines_found
 
 
-def ask(engine, body, images):
+def plan_skills(chat, choice):
+    if choice=='none':
+        return ()
+    if choice=='auto':
+        fields=[str((chat.get(k) or {}).get('name','')) for k in ('source','template')]
+        fields+=list((chat.get('template') or {}).get('headers',[]))
+        text=' '.join(map(str,fields)).lower()
+        vanity=bool(re.search(r'浴室柜|洗手台|台盆|vanit(?:y|ies)',text))
+        door=bool(re.search(r'淋浴门|淋浴房|shower door',text))
+        choice='general' if vanity==door else 'vanity' if vanity else 'door'
+    base,vanity,door=listing_codex.SKILLS
+    return {'general':(base,), 'vanity':(base,vanity), 'door':(base,door)}[choice]
+
+
+def ask(engine, body, images, skills=()):
+    if skills:
+        from backend.listing_copy_ai import product_table_guide
+        system=SYSTEM+'\n只做方案规划，使用所选 Skill 中适用的规则。按用户需要选择列、SKU、版本和写作要求。说明证据缺口、待核字段和验收办法。不得声称已联网或已核验，禁止执行文件和命令。未要求时不改动价格和来源列。\n'+product_table_guide()
+        return 'Codex', listing_codex.write(system,body,SCHEMA,images,skills=skills)
+
     found = engines()
     name = engine if engine != 'auto' else 'codex' if found['codex'] else 'claude'
     if not found[name]:
@@ -350,10 +370,10 @@ def ask(engine, body, images):
     if name == 'codex':
         try:
             return name, listing_codex.write(SYSTEM, body, SCHEMA, images)
-        except HTTPException:
-            if engine != 'auto' or not found['claude']:
+        except HTTPException as exc:
+            if exc.status_code==429 or engine != 'auto' or not found['claude']:
                 raise
-            name = 'claude'              # 自动选择时，Codex 未登录或额度用完就换 Claude
+            name = 'claude'              # 仅在选择自动对话且未触发订阅保护时使用备选
     text = SYSTEM+'\n只输出一个 JSON 对象，符合这个 schema：'+json.dumps(SCHEMA)+'\nDATA:\n'+body
     try:
         return name, agent_llm.ask(text, images, choice='claude', timeout=240)
@@ -396,11 +416,12 @@ def absorb(chat, data):
     return reply+('\n\n未采纳：'+'；'.join(dict.fromkeys(notes)) if notes else '')
 
 
-def answer(ident, engine):
+def answer(ident, engine, skill="none"):
     try:
         chat = read(ident)
         images = [(r['id'], folder(ident)/(r['id']+'.jpg')) for r in chat['refs'] if r['kind'] == 'image'][-4:]
-        name, data = ask(engine, prompt(chat), images)
+        skills=plan_skills(chat,skill)
+        name, data = ask(engine, prompt(chat), images,skills)
         if not isinstance(data, dict):
             raise HTTPException(502, 'AI 回复格式有误，请重发')
         error = ''
@@ -414,7 +435,7 @@ def answer(ident, engine):
             return
         chat.update(status='idle', error=error)
         if not error:
-            say(chat, 'agent', absorb(chat, data), engine=name)
+            say(chat, 'agent', absorb(chat, data), engine=name, skills=list(skills))
         write(chat)
 
 
@@ -570,7 +591,7 @@ def register(app, db, Product, giga_post):
             say(chat, 'user', req.text.strip())
             chat.update(status='thinking', since=time.time(), error='')
             write(chat)
-        threading.Thread(target=answer, args=(req.id, req.engine), daemon=True).start()
+        threading.Thread(target=answer, args=(req.id, req.engine, req.skill), daemon=True).start()
         return view(chat)
 
     @app.post('/api/sheets/chat/apply')

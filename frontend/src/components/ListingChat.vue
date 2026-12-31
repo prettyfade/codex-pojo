@@ -10,7 +10,7 @@ defineProps<{disabled:boolean}>()
 const emit=defineEmits<{imported:[data:any]}>()
 const storage='giga.listing.chat'+(user.value?'.'+user.value.name:'')
 const open=ref(false),busy=ref(''),chat=ref<any>(null),error=ref('')
-const text=ref(''),engine=ref('auto'),log=ref<HTMLElement>()
+const text=ref(''),engine=ref('codex'),skill=ref('auto'),log=ref<HTMLElement>()
 const mode=ref('upload'),layouts=ref<Layout[]>([]),shown=ref(''),find=ref(''),query=ref(''),onlyOpen=ref(false)
 const isAdmin=computed(()=>!user.value||user.value.role==='admin')
 const thinking=computed(()=>chat.value?.status==='thinking')
@@ -102,9 +102,10 @@ async function keep(){
  }catch(e){fail(e,'模板保存失败')}
  finally{busy.value=''}
 }
-async function send(value=text.value){
+async function send(value=text.value,planOnly=false){
+ if(planOnly)value='按所选 Skill 拟定可执行制表方案，列明资料、字段来源、版本与待核项。'+value
  if(!value.trim()||locked.value)return
- if(await call('send','chat/send',{id:chat.value.id,text:value.trim(),engine:engine.value},'发送失败，请重试'))text.value=''
+ if(await call('send','chat/send',{id:chat.value.id,text:value.trim(),engine:planOnly?'codex':engine.value,skill:planOnly?skill.value:'none'},'发送失败，请重试'))text.value=''
 }
 function enter(e:KeyboardEvent){if(!e.shiftKey&&!e.isComposing){e.preventDefault();void send()}}
 async function apply(){
@@ -193,13 +194,21 @@ const tips=['检查列对应，名称不同但意思相同的帮我对上','文�
       <p>用平常的话告诉我这张表要怎么做，比如哪些列照抄、文案什么风格、只做哪些商品。也可以上传图片或说明文件给我参考。</p>
       <button v-for="t in tips" :key="t" :disabled="locked" @click="text=t">{{t}}</button>
      </div>
-     <div v-for="(m,i) in chat.messages" :key="i" :class="['msg',m.role]">{{m.text}}</div>
+     <div v-for="(m,i) in chat.messages" :key="i" :class="['msg',m.role]"><small v-if="m.skills?.length">已调用 {{m.skills.join(' + ')}}<br/></small>{{m.text}}</div>
      <div v-if="thinking" class="msg agent wait">正在处理，通常要几十秒…</div>
     </div>
     <div v-if="chat.refs.length" class="refs">
      <span v-for="r in chat.refs" :key="r.id"><b :title="r.name">{{r.name}}</b><template v-if="r.kind==='xlsx'"><el-button link size="small" type="primary" :disabled="locked" @click="adopt(r.id,'source')">作产品表</el-button><el-button link size="small" type="primary" :disabled="locked" @click="adopt(r.id,'template')">作模板</el-button></template></span>
     </div>
     <el-input v-model="text" type="textarea" :rows="3" maxlength="4000" resize="none" aria-label="给 AI 的要求" placeholder="写下制表要求，回车发送，Shift+回车换行" @keydown.enter="enter"/>
+    <div class="line send">
+     <el-select v-model="skill" style="margin-left:0;width:135px" size="small" aria-label="制表技能">
+      <el-option value="auto" label="自动匹配 Skill"/><el-option value="general" label="通用产品表"/>
+      <el-option value="vanity" label="浴室柜"/><el-option value="door" label="淋浴门"/>
+     </el-select>
+     <el-button :disabled="locked||!chat.engines.codex||!source||!template" @click="send(text,true)">按 Skill 制定方案</el-button>
+    </div>
+    <small>使用 Codex 订阅规划，核对列设置后再生成草稿。无需联网核验的步骤可直接规划，缺失资料需补核。</small>
     <div class="line send">
      <label class="pick plain" :class="{off:locked}" title="xlsx、csv、txt、md 或图片"><input type="file" multiple accept=".xlsx,.csv,.txt,.md,.png,.jpg,.jpeg,.webp" :disabled="locked" @change="upload($event,'reference')"/><el-icon><Paperclip/></el-icon>{{busy==='reference'?'上传中…':'参考文件'}}</label>
      <el-select v-model="engine" size="small" aria-label="对话使用的 AI">
